@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euxo pipefail
+set -euo pipefail
 test "$GITHUB_REF_NAME" = experiment/hosted-k3d
 git config user.name 'PR15 experiment bot'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -17,7 +17,14 @@ kubectl create namespace devops-demo
 kubectl -n devops-demo apply -f k8s/
 kubectl -n devops-demo rollout status deployment/demo-web --timeout=180s
 kubectl -n devops-demo get deploy,pods,svc,endpointslice -o wide
-http() { kubectl -n devops-demo exec deployment/demo-web -- wget -qO- http://demo-web/; }
+http() {
+  kubectl -n devops-demo port-forward --address 127.0.0.1 svc/demo-web 8080:80 > /tmp/port-forward.log 2>&1 &
+  local forward=$! result=0
+  curl --fail --silent --show-error --retry 8 --retry-connrefused --retry-delay 1 --max-time 4 http://127.0.0.1:8080/ || result=$?
+  kill "$forward" 2>/dev/null || true
+  wait "$forward" 2>/dev/null || true
+  return "$result"
+}
 test "$(http)" = version=1.0.0
 kubectl create namespace argocd
 curl -fsSL --max-time 45 https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml -o /tmp/argocd.yml
@@ -31,7 +38,11 @@ status() { kubectl -n argocd get app demo-web -o jsonpath='{.status.sync.revisio
 await_health() {
   local sha
   sha=$(git rev-parse HEAD)
-  for _ in {1..60}; do
+  printf "Waiting for Argo auto-sync of %s\n" "$sha"
+  for attempt in {1..60}; do
+    if (( attempt % 5 == 1 )); then
+      kubectl -n argocd annotate app demo-web argocd.argoproj.io/refresh=hard --overwrite
+    fi
     if [[ "$(status)" == "$sha Synced Healthy" ]]; then status; echo; return; fi
     sleep 4
   done
@@ -47,7 +58,7 @@ http
 test "$(http)" = version=1.1.0
 kubectl -n devops-demo get pods -o wide
 kubectl -n devops-demo scale deploy/demo-web --replicas=1
-kubectl -n devops-demo get deploy demo-web
+kubectl -n devops-demo get deploy demo-web -o jsonpath='{.spec.replicas}{"\n"}'
 for _ in {1..40}; do
   [[ "$(kubectl -n devops-demo get deploy demo-web -o jsonpath='{.spec.replicas}')" == 2 ]] && break
   sleep 3
@@ -59,11 +70,13 @@ sed -i 's/nginx:1.31.10-alpine/nginx:devops-nonexistent-15/' k8s/deployment.yml
 git commit -am 'test: reproduce image pull failure'
 git push origin HEAD
 for _ in {1..45}; do
+  kubectl -n argocd annotate app demo-web argocd.argoproj.io/refresh=hard --overwrite
   if kubectl -n devops-demo get pods | grep -E 'ErrImagePull|ImagePullBackOff'; then break; fi
   sleep 4
 done
 kubectl -n devops-demo get pods | grep -E 'ErrImagePull|ImagePullBackOff'
 kubectl -n devops-demo describe pods > evidence/bad-image-pods.log
+grep -E "Failed to pull image|manifest unknown|ImagePullBackOff" evidence/bad-image-pods.log || true
 status; echo
 git revert --no-edit HEAD
 git push origin HEAD
