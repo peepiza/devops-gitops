@@ -1,0 +1,48 @@
+name: PR15 hosted Argo CD UI evidence
+on:
+  push:
+    branches: [experiment/hosted-argocd-ui]
+    paths: [.github/workflows/hosted-argocd-ui.yml, scripts/hosted-argocd-ui.cjs]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/{screenshots,logs}
+          curl -fsSL --max-time 80 https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 -o /tmp/k3d
+          curl -fsSL --max-time 80 https://dl.k8s.io/release/v1.35.9/bin/linux/amd64/kubectl -o /tmp/kubectl
+          chmod +x /tmp/{k3d,kubectl}
+          export PATH="/tmp:$PATH"
+          k3d cluster create devops15 --image rancher/k3s:v1.35.9-k3s1 --api-port 127.0.0.1:6550 --k3s-arg '--disable=traefik@server:0' --k3s-arg '--disable=servicelb@server:0' --wait --timeout 180s
+          kubectl create namespace devops-demo
+          kubectl create namespace argocd
+          curl -fsSL --max-time 45 https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml -o /tmp/argo.yaml
+          kubectl -n argocd apply --server-side --force-conflicts -f /tmp/argo.yaml
+          kubectl wait --for=condition=Established crd/applications.argoproj.io --timeout=120s
+          sed 's/targetRevision: main/targetRevision: 98dc693b9317b7039a64c896fa07fa160e8594f1/' argocd/application.yml | kubectl apply -f -
+          for i in {1..55}; do
+            current=$(kubectl -n argocd get app demo-web -o jsonpath='{.status.sync.status} {.status.health.status}')
+            if [[ "$current" == "Synced Healthy" ]]; then break; fi
+            sleep 4
+          done
+          test "$current" = 'Synced Healthy'
+          kubectl -n argocd get app demo-web -o jsonpath='{.status.sync.revision} {.status.sync.status} {.status.health.status}' | tee evidence/logs/status.log
+          kubectl -n devops-demo get deployment,pods,service,endpointslice | tee evidence/logs/resources.log
+          kubectl -n argocd rollout status deploy/argocd-server --timeout=120s
+          kubectl -n argocd port-forward --address 127.0.0.1 svc/argocd-server 8081:443 >/tmp/argo-forward.log 2>&1 &
+          kubectl -n devops-demo port-forward --address 127.0.0.1 svc/demo-web 8080:80 >/tmp/app-forward.log 2>&1 &
+          export ARGO_LAB_PASSWORD=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+          printf '::add-mask::%s\n' "$ARGO_LAB_PASSWORD"
+          npm install --prefix /tmp/pr15-ui --no-audit --no-fund playwright-core
+          node scripts/hosted-argocd-ui.cjs
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr15-argocd-ui
+          path: evidence/
