@@ -1,0 +1,20 @@
+name: PR15 hosted k3d experiment
+on:
+  push:
+    branches: [experiment/hosted-k3d]
+    paths: [.github/workflows/hosted-k3d.yml, scripts/hosted-k3d.sh]
+permissions:
+  contents: write
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p evidence && bash scripts/hosted-k3d.sh 2>&1 | tee evidence/experiment.log
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr15-hosted-evidence
+          path: evidence/
