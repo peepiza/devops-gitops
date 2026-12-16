@@ -29,6 +29,7 @@ jobs:
           for i in {1..55}; do
             current=$(kubectl -n argocd get app demo-web -o jsonpath='{.status.sync.status} {.status.health.status}')
             if [[ "$current" == "Synced Healthy" ]]; then break; fi
+            if (( i % 5 == 0 )); then kubectl -n argocd annotate app demo-web argocd.argoproj.io/refresh=hard --overwrite; fi
             sleep 4
           done
           test "$current" = 'Synced Healthy'
